@@ -1,0 +1,5 @@
+streamlit
+requests
+pypdf
+python-docx
+python-pptx
