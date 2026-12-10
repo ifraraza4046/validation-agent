@@ -176,7 +176,7 @@ STRICT RULES:
 
 # 7. Streamlit Web UI
 st.set_page_config(page_title="SRS Validation & Verification Agent", layout="wide")
-st.title("IEEE 830 / 29148 SRS Validation & Verification Agent")
+st.title("SRS Validation & Verification Agent")
 st.caption("Audits SRS documents for Completeness, Consistency, Ambiguity/Testability, and Stakeholder Traceability.")
 
 if "report_md" not in st.session_state:
