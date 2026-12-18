@@ -58,21 +58,72 @@ def detect_output_format(instructions: str, current_fmt: str = "docx") -> str:
     return current_fmt
 
 
-# 3. Export to Word (.docx)
+# Helper to preserve **bold** markdown inside Word paragraphs and table cells
+def add_formatted_runs(paragraph, text: str):
+    parts = re.split(r"(\*\*.*?\*\*)", text)
+    for part in parts:
+        if part.startswith("**") and part.endswith("**") and len(part) > 4:
+            run = paragraph.add_run(part[2:-2])
+            run.bold = True
+        else:
+            paragraph.add_run(part)
+
+
+# 3. Export to Word (.docx) — preserves Bold, Headings, Lists, and real Word Tables
 def create_docx_bytes(content: str) -> bytes:
     doc = Document()
-    for line in content.split("\n"):
-        line = line.strip()
-        if line.startswith("# "):
-            doc.add_heading(line[2:], level=1)
-        elif line.startswith("## "):
-            doc.add_heading(line[3:], level=2)
-        elif line.startswith("### "):
-            doc.add_heading(line[4:], level=3)
-        elif line.startswith("- ") or line.startswith("* "):
-            doc.add_paragraph(line[2:], style="List Bullet")
-        elif line:
-            doc.add_paragraph(line)
+    lines = content.split("\n")
+    i = 0
+    while i < len(lines):
+        raw_line = lines[i].strip()
+        if not raw_line:
+            i += 1
+            continue
+
+        # Handle Markdown Tables properly as real Word Tables
+        if raw_line.startswith("|") and raw_line.endswith("|"):
+            table_lines = []
+            while i < len(lines) and lines[i].strip().startswith("|") and lines[i].strip().endswith("|"):
+                tl = lines[i].strip()
+                if not re.match(r"^\|[\s\-:|]+\|$", tl):
+                    table_lines.append(tl)
+                i += 1
+            if table_lines:
+                rows_data = [[cell.strip() for cell in tl.strip("|").split("|")] for tl in table_lines]
+                num_cols = max(len(r) for r in rows_data)
+                table = doc.add_table(rows=len(rows_data), cols=num_cols)
+                table.style = "Table Grid"
+                for r_idx, row in enumerate(rows_data):
+                    for c_idx, val in enumerate(row):
+                        cell = table.cell(r_idx, c_idx)
+                        p = cell.paragraphs[0]
+                        add_formatted_runs(p, val)
+                        if r_idx == 0:
+                            for run in p.runs:
+                                run.bold = True
+            continue
+
+        if raw_line.startswith("# "):
+            p = doc.add_heading(level=1)
+            add_formatted_runs(p, raw_line[2:].strip())
+        elif raw_line.startswith("## "):
+            p = doc.add_heading(level=2)
+            add_formatted_runs(p, raw_line[3:].strip())
+        elif raw_line.startswith("### "):
+            p = doc.add_heading(level=3)
+            add_formatted_runs(p, raw_line[4:].strip())
+        elif raw_line.startswith("- ") or raw_line.startswith("* "):
+            p = doc.add_paragraph(style="List Bullet")
+            add_formatted_runs(p, raw_line[2:].strip())
+        elif re.match(r"^\d+\.\s+", raw_line):
+            cleaned = re.sub(r"^\d+\.\s+", "", raw_line)
+            p = doc.add_paragraph(style="List Number")
+            add_formatted_runs(p, cleaned)
+        else:
+            p = doc.add_paragraph()
+            add_formatted_runs(p, raw_line)
+        i += 1
+
     buffer = io.BytesIO()
     doc.save(buffer)
     buffer.seek(0)
@@ -112,44 +163,53 @@ def create_pptx_bytes(content: str, title: str) -> bytes:
     return buffer.getvalue()
 
 
-# 5. Pure-Python PDF generator (zero extra libraries needed)
+# 5. Pure-Python PDF generator (preserves Headings, Bold sizes, and clean layout)
 def create_pdf_bytes(content: str) -> bytes:
     clean = content.encode("latin-1", "replace").decode("latin-1")
-    wrapped_lines = []
+    items = []  # tuples of (font_tag, font_size, line_text)
     for raw_line in clean.split("\n"):
-        line = raw_line.replace("**", "").strip()
+        line = raw_line.strip()
         if not line:
-            wrapped_lines.append("")
+            items.append(("/F1", 10, ""))
             continue
-        while len(line) > 85:
-            split_at = line.rfind(" ", 0, 85)
-            if split_at == -1:
-                split_at = 85
-            wrapped_lines.append(line[:split_at])
-            line = line[split_at:].strip()
-        wrapped_lines.append(line)
+        if line.startswith("# "):
+            items.append(("/F2", 16, line[2:].replace("**", "").strip()))
+        elif line.startswith("## "):
+            items.append(("/F2", 13, line[3:].replace("**", "").strip()))
+        elif line.startswith("### "):
+            items.append(("/F2", 11, line[4:].replace("**", "").strip()))
+        else:
+            text = line.replace("**", "")
+            while len(text) > 85:
+                split_at = text.rfind(" ", 0, 85)
+                if split_at == -1:
+                    split_at = 85
+                items.append(("/F1", 10, text[:split_at]))
+                text = text[split_at:].strip()
+            items.append(("/F1", 10, text))
 
-    pages = [wrapped_lines[i : i + 48] for i in range(0, max(1, len(wrapped_lines)), 48)]
-    objects = []
-    objects.append(b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n")
+    pages = [items[i : i + 44] for i in range(0, max(1, len(items)), 44)]
+    objects = [b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n"]
     page_ids = [3 + i * 2 for i in range(len(pages))]
     kids_str = " ".join(f"{pid} 0 R" for pid in page_ids)
-    font_id = 3 + len(pages) * 2
+    f1_id = 3 + len(pages) * 2
+    f2_id = f1_id + 1
     objects.append(f"2 0 obj << /Type /Pages /Kids [{kids_str}] /Count {len(pages)} >> endobj\n".encode("latin-1"))
 
-    for idx, page_lines in enumerate(pages):
+    for idx, page_items in enumerate(pages):
         page_id = 3 + idx * 2
         content_id = page_id + 1
-        stream_cmds = ["BT", "/F1 10 Tf", "50 750 Td", "14 TL"]
-        for ln in page_lines:
+        stream_cmds = ["BT", "50 755 Td"]
+        for font_tag, size, ln in page_items:
             escaped = ln.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
-            stream_cmds.append(f"({escaped}) Tj T*")
+            leading = size + 6
+            stream_cmds.append(f"{font_tag} {size} Tf {leading} TL ({escaped}) Tj T*")
         stream_cmds.append("ET")
         stream_bytes = "\n".join(stream_cmds).encode("latin-1")
 
         objects.append(
             f"{page_id} 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
-            f"/Resources << /Font << /F1 {font_id} 0 R >> >> /Contents {content_id} 0 R >> endobj\n".encode("latin-1")
+            f"/Resources << /Font << /F1 {f1_id} 0 R /F2 {f2_id} 0 R >> >> /Contents {content_id} 0 R >> endobj\n".encode("latin-1")
         )
         objects.append(
             f"{content_id} 0 obj << /Length {len(stream_bytes)} >> stream\n".encode("latin-1")
@@ -157,7 +217,8 @@ def create_pdf_bytes(content: str) -> bytes:
             + b"\nendstream endobj\n"
         )
 
-    objects.append(f"{font_id} 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj\n".encode("latin-1"))
+    objects.append(f"{f1_id} 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj\n".encode("latin-1"))
+    objects.append(f"{f2_id} 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >> endobj\n".encode("latin-1"))
 
     pdf_out = bytearray(b"%PDF-1.4\n")
     offsets = [0]
@@ -207,7 +268,7 @@ def build_requested_file(content: str, title: str, fmt: str):
         )
 
 
-# 7. Save & load full chat sessions (including follow-up refinement chat)
+# 7. Save & load full chat sessions
 def save_chat_session(
     session_id: str,
     doc_title: str,
@@ -316,13 +377,14 @@ Produce a COMPLETE, CLEAN, UNAMBIGUOUS, CONSISTENT, and FULLY REVISED SRS docume
 - Resolve every contradiction/inconsistency according to the user's decision.
 - Fill in all missing functional, non-functional, error-handling, and edge-case gaps.
 - Preserve all valid requirements, IDs, and domain details.
-- Output clean, well-structured Markdown (#, ##, ###).
+- STRICTLY preserve the EXACT original document structure, section numbers, heading hierarchy, and table formats of the uploaded SRS. Do not reorder, rename, or remove original sections unless fixing a confirmed defect.
+- Output clean, well-structured Markdown (#, ##, ###, and Markdown tables where appropriate).
 """
 
 REFINE_CHAT_PROMPT = """
 You are a Senior Software Requirements Engineer specializing in IEEE 830 and IEEE 29148 standards.
 The user wants to refine or update their existing Revised SRS document via chat.
-Apply the user's requested changes accurately while keeping the rest of the SRS intact, consistent, and unambiguous.
+Apply the user's requested changes accurately while keeping the rest of the SRS intact, consistent, unambiguous, and in the exact same structure and table formats.
 Output the FULL updated SRS document in clean Markdown (#, ##, ###) without extra conversational filler.
 """
 
@@ -497,7 +559,6 @@ if st.session_state.final_srs_md:
     st.subheader("✅ Complete Defect-Free SRS Document")
     st.markdown(st.session_state.final_srs_md)
 
-    # Show any follow-up refinement chat history
     if st.session_state.chat_notes:
         st.divider()
         st.subheader("💬 Refinement Chat Log")
@@ -507,7 +568,6 @@ if st.session_state.final_srs_md:
             with st.chat_message("assistant"):
                 st.write(note["assistant"])
 
-    # Follow-up Chat Input to refine the generated SRS further
     follow_up = st.chat_input("Ask to refine this SRS further (e.g., 'Add PKR currency in FR-04', 'Give in PPT format')...")
     if follow_up:
         new_fmt = detect_output_format(follow_up, st.session_state.output_fmt)
